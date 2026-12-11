@@ -1,4 +1,10 @@
-# THIS REPOSITORY HAS BEEN ARCHIVED. See https://github.com/p-e-w/heretic/issues/601 for more information.
+> [!NOTE]
+>
+> **This is a fork of [p-e-w/heretic](https://github.com/p-e-w/heretic)**, which has been archived
+> (see [issue #601](https://github.com/p-e-w/heretic/issues/601)). It is not maintained by
+> or affiliated with the original author. The community links below (Discord, Matrix, Hugging Face,
+> Codeberg) belong to the original project. Changes in this fork are listed in
+> [Changes in this fork](#changes-in-this-fork).
 
 <div align="center">
 
@@ -74,15 +80,53 @@ produced with competing abliteration tools.[^2][^3]
 &nbsp;
 
 
+## Changes in this fork
+
+### Fused MoE experts are abliterated
+
+Transformers 5 stores the routed experts of most MoE models as a single 3D parameter
+per layer ("fused experts"): Qwen3 MoE, Qwen3.5 MoE, Qwen4, DeepSeek V3/V4, Mixtral,
+GLM 4 MoE and many others. The original Heretic looks for experts as separate
+`nn.Linear` modules, finds none, and silently leaves the routed experts unmodified,
+so only attention and shared experts were ever abliterated on these models.
+
+This fork adds support for them in the **Abliteration** modifier:
+
+* Fused experts are detected per layer (including `is_transposed` layouts) and optimized
+  as their own component, `mlp.experts.down_proj`, with its own weight distribution.
+* Each expert gets its own rank-r LoRA adapter (PEFT `target_parameters`), so resetting,
+  merging and exporting the adapter work as before, and merged models keep their original
+  parameter names.
+* All `row_normalization` modes are supported, including the default MPOA.
+* New setting `modify_fused_experts` (default `true`). Set it to `false` to reproduce
+  results from the original Heretic exactly.
+
+ARA, the default modifier, does not modify fused experts. To use this on an MoE model,
+select the Abliteration modifier in your `config.toml`:
+
+```toml
+modifiers = [
+    { plugin = "heretic.modifiers.abliteration.Abliteration" },
+]
+```
+
+Tests: [`tests/test_fused_experts.py`](/tests/test_fused_experts.py), on tiny random
+Qwen3 MoE and Qwen4 models. The reproducibility tests `qwen3.5-moe` and `deepseek-v4`
+change with the new default and pass with `modify_fused_experts = false`; their stored
+hashes have not been updated.
+
 ## Usage
 
 Prepare a Python 3.10+ environment with PyTorch 2.6+ installed as appropriate
 for your hardware. Then run:
 
 ```sh
-pip install -U heretic-llm
+pip install -U git+https://github.com/wanleung/heretic.git
 heretic Qwen/Qwen3-4B-Instruct-2507
 ```
+
+`pip install heretic-llm` installs the original Heretic from PyPI, which does not include
+the changes in this fork.
 
 Replace `Qwen/Qwen3-4B-Instruct-2507` with whatever model you want to process.
 **By default, Heretic performs censorship removal (refusal suppression).**
