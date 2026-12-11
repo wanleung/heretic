@@ -93,6 +93,48 @@ def _collapse_flattened_residual_streams(
     )
 
 
+# Component name for the routed experts of MoE models that store all experts of a layer
+# as a single 3D parameter ("fused experts"), e.g. Qwen3 MoE, Qwen3.5 MoE and Qwen4-Exp
+# in Transformers 5. Their down projection is a tensor of shape (experts, out, in)
+# (or (experts, in, out) for implementations with is_transposed=True), not a list of
+# nn.Linear modules, so the per-expert loops in get_layer_modules find nothing for them.
+FUSED_EXPERTS_COMPONENT = "mlp.experts.down_proj"
+
+# The parameter of a fused experts module that writes into the residual stream.
+FUSED_EXPERTS_PARAMETER = "down_proj"
+
+
+def _fused_experts_base(module: Module) -> Module:
+    """Returns the experts module itself, unwrapping a PEFT ParamWrapper if present."""
+    get_base_layer = getattr(module, "get_base_layer", None)
+    return get_base_layer() if callable(get_base_layer) else module
+
+
+def is_fused_experts(module: Any) -> bool:
+    """
+    Whether the module is a fused experts module (or a PEFT wrapper around one),
+    i.e. it holds the down projections of all experts as one 3D parameter.
+    """
+    if not isinstance(module, Module):
+        return False
+    weight = getattr(_fused_experts_base(module), FUSED_EXPERTS_PARAMETER, None)
+    return isinstance(weight, Tensor) and weight.ndim == 3
+
+
+def fused_experts_weight(module: Module) -> Tensor:
+    """
+    Returns the down projections of a fused experts module (or a PEFT wrapper around one)
+    with shape (experts, out_features, in_features), i.e. each expert's matrix in the same
+    orientation as an nn.Linear weight. This is a view, not a copy.
+    """
+    base = _fused_experts_base(module)
+    weight = cast(Tensor, getattr(base, FUSED_EXPERTS_PARAMETER))
+    if getattr(base, "is_transposed", False):
+        # Stored as (experts, in_features, out_features).
+        weight = weight.transpose(1, 2)
+    return weight
+
+
 # Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
 # which makes the residuals, and therefore the modified model, depend on the day
 # Heretic is run. Rendering templates with a fixed date keeps results reproducible.
@@ -275,7 +317,19 @@ class Model:
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
-    def apply_lora(self, lora_rank: int):
+        fused_blocks = [
+            module
+            for layer_index in range(len(self.get_layers()))
+            for module in self.get_fused_experts(layer_index)
+        ]
+        if fused_blocks:
+            num_experts = sum(fused_experts_weight(m).shape[0] for m in fused_blocks)
+            print(
+                f"  * [bold]{FUSED_EXPERTS_COMPONENT}[/]: [bold]{len(fused_blocks)}[/] fused expert blocks "
+                f"([bold]{num_experts}[/] experts total; modified by Abliteration if modify_fused_experts is enabled)"
+            )
+
+    def apply_lora(self, lora_rank: int, fused_experts: bool = False):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
 
@@ -300,9 +354,26 @@ class Model:
 
         target_modules = sorted(target_modules_set)
 
+        # Fused experts hold all experts' down projections in one 3D parameter,
+        # which PEFT can only wrap by targeting the parameter itself
+        # (one rank-r adapter per expert, see peft.tuners.lora.layer.ParamWrapper).
+        target_parameters: list[str] = []
+        if fused_experts:
+            for layer_index in range(len(self.get_layers())):
+                for module in self.get_fused_experts(layer_index):
+                    full_name = module_id_to_full_name.get(id(module))
+                    if full_name is not None:
+                        target_parameters.append(
+                            f"{full_name}.{FUSED_EXPERTS_PARAMETER}"
+                        )
+            target_parameters.sort()
+
         self.peft_config = LoraConfig(
             r=lora_rank,
             target_modules=target_modules,
+            # Only pass the argument when it is used, so the configuration (and therefore
+            # the saved adapter) of models without fused experts is unchanged.
+            **({"target_parameters": target_parameters} if target_parameters else {}),
             lora_alpha=lora_rank,  # Apply adapter at full strength.
             lora_dropout=0,
             bias="none",
@@ -550,13 +621,41 @@ class Model:
 
         return modules
 
-    def get_modifiable_components(self) -> list[str]:
+    def get_fused_experts(self, layer_index: int) -> list[Module]:
+        """
+        Returns the fused experts modules of a layer (see FUSED_EXPERTS_COMPONENT),
+        or their PEFT wrappers once apply_lora(..., fused_experts=True) has been called.
+
+        These are deliberately not part of get_layer_modules, because they are not
+        nn.Linear modules and must not be passed to code that assumes they are
+        (e.g. ARA and get_module_io).
+        """
+        layer = self.get_layers()[layer_index]
+
+        modules: list[Module] = []
+
+        # Where the routed experts live in different model families.
+        for parent_name in ["mlp", "block_sparse_moe", "feed_forward", "moe"]:
+            with suppress(Exception):
+                module = getattr(layer, parent_name).experts
+                if is_fused_experts(module):
+                    modules.append(module)
+
+        return modules
+
+    def get_modifiable_components(
+        self,
+        include_fused_experts: bool = False,
+    ) -> list[str]:
         components: set[str] = set()
 
         # Scan all layers because hybrid models (e.g. Qwen3.5 MoE) have different
         # components on different layers (some have self_attn, others linear_attn).
         for layer_index in range(len(self.get_layers())):
             components.update(self.get_layer_modules(layer_index).keys())
+
+            if include_fused_experts and self.get_fused_experts(layer_index):
+                components.add(FUSED_EXPERTS_COMPONENT)
 
         return sorted(components)
 

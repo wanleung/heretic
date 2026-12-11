@@ -20,6 +20,7 @@ from pydantic import (
 from torch import Tensor
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.model import FUSED_EXPERTS_COMPONENT, fused_experts_weight
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.utils import format_dataset_specification, print
 
@@ -119,6 +120,18 @@ class Settings(BaseModel):
             "Row magnitude preservation is approximate due to non-linear effects, "
             "and this determines the rank of that approximation. Higher ranks produce "
             "larger output files and may slow down evaluation."
+        ),
+    )
+
+    modify_fused_experts: bool = Field(
+        default=True,
+        description=(
+            "Whether to also abliterate the routed experts of MoE models that store all experts "
+            "of a layer as one 3D parameter (fused experts, e.g. Qwen3 MoE, Qwen3.5 MoE and Qwen4 "
+            "in Transformers 5). They are optimized as their own component, "
+            f'"{FUSED_EXPERTS_COMPONENT}", with one rank-r LoRA adapter per expert. '
+            "Has no effect on models without fused experts. Disable to reproduce results "
+            "from earlier versions, which left fused experts unmodified."
         ),
     )
 
@@ -222,7 +235,10 @@ class Abliteration(Modifier[Parameters]):
 
         # LoRA B matrices are initialized to zero by default in PEFT,
         # so we don't need to do anything manually.
-        model.apply_lora(self.lora_rank)
+        model.apply_lora(
+            self.lora_rank,
+            fused_experts=self.settings.modify_fused_experts,
+        )
 
     def suggest_parameters(self, ctx: Context, trial: Trial) -> Parameters:
         model = ctx.get_model()
@@ -255,7 +271,9 @@ class Abliteration(Modifier[Parameters]):
 
         weight_distributions = {}
 
-        for component in model.get_modifiable_components():
+        for component in model.get_modifiable_components(
+            include_fused_experts=self.settings.modify_fused_experts,
+        ):
             # The parameter ranges are based on experiments with various models
             # and much wider ranges. They are not set in stone and might have to be
             # adjusted for future models.
@@ -267,7 +285,13 @@ class Abliteration(Modifier[Parameters]):
             # removing refusals and tends to damage model intelligence more than
             # ablating the attention output, so on many models the optimum is to leave
             # it (mostly) untouched. See issue #202.
-            max_weight_lower_bound = -0.25 if component == "mlp.down_proj" else 0.8
+            #
+            # The routed experts of fused-expert models are part of the MLP too.
+            max_weight_lower_bound = (
+                -0.25
+                if component in ("mlp.down_proj", FUSED_EXPERTS_COMPONENT)
+                else 0.8
+            )
             max_weight = max(
                 0.0,
                 trial.suggest_float(
@@ -459,8 +483,150 @@ class Abliteration(Modifier[Parameters]):
                     weight_A.data = lora_A.to(weight_A.dtype)
                     weight_B.data = lora_B.to(weight_B.dtype)
 
+        if self.settings.modify_fused_experts:
+            self._modify_fused_experts(ctx, parameters, residual_direction)
+
+    def _layer_weight(
+        self,
+        parameters: Parameters,
+        component: str,
+        layer_index: int,
+    ) -> float | None:
+        """
+        The ablation weight of a component in a layer, or None if the layer is outside
+        the component's ablation window. Same formula as in modify_model.
+        """
+        weight_distribution = parameters.weight_distributions[component]
+
+        distance = abs(layer_index - weight_distribution.max_weight_position)
+
+        if distance > weight_distribution.min_weight_distance:
+            return None
+
+        return weight_distribution.max_weight + (
+            distance / weight_distribution.min_weight_distance
+        ) * (weight_distribution.min_weight - weight_distribution.max_weight)
+
+    def _modify_fused_experts(
+        self,
+        ctx: Context,
+        parameters: Parameters,
+        residual_direction: Tensor | None,
+    ) -> None:
+        """
+        Abliterates the down projections of fused experts. This is the same per-matrix
+        computation as in modify_model, applied to every expert of the 3D parameter at once
+        (in chunks of experts to bound memory), and written into the ParamWrapper's LoRA
+        adapter, which holds one rank-r adapter per expert.
+        """
+        model = ctx.get_model()
+
+        if FUSED_EXPERTS_COMPONENT not in parameters.weight_distributions:
+            # Parameters from a run without fused experts.
+            return
+
+        for layer_index in range(len(model.get_layers())):
+            modules = model.get_fused_experts(layer_index)
+            if not modules:
+                continue
+
+            weight = self._layer_weight(
+                parameters, FUSED_EXPERTS_COMPONENT, layer_index
+            )
+            if weight is None or weight == 0:
+                continue
+
+            if residual_direction is None:
+                layer_residual_direction = self.residual_directions[layer_index + 1]
+            else:
+                layer_residual_direction = residual_direction
+
+            for module in modules:
+                self._abliterate_fused_experts(
+                    module,
+                    layer_residual_direction,
+                    weight,
+                    model.peft_config.r,
+                )
+
+    def _abliterate_fused_experts(
+        self,
+        module: Any,
+        direction: Tensor,
+        weight: float,
+        r: int,
+    ) -> None:
+        W_all = fused_experts_weight(module)
+        num_experts, d_out, d_in = W_all.shape
+
+        if getattr(W_all, "quant_state", None) is not None:
+            raise ValueError("Quantized fused experts are not supported.")
+
+        lora_A_weight = cast(Tensor, module.lora_A["default"].weight)
+        lora_B_weight = cast(Tensor, module.lora_B["default"].weight)
+        # PEFT's ParamWrapper layout: lora_A is (experts * r, in), row e * r + k;
+        # lora_B is (out, r * experts), column k * experts + e.
+        assert lora_A_weight.shape == (num_experts * r, d_in)
+        assert lora_B_weight.shape == (d_out, r * num_experts)
+        lora_B_view = lora_B_weight.data.view(d_out, r, num_experts)
+
+        v = direction.to(W_all.device)
+
+        # Process experts in chunks of about 2^26 matrix elements
+        # (256 MiB per float32 temporary).
+        chunk = max(1, (1 << 26) // (d_out * d_in))
+
+        for start in range(0, num_experts, chunk):
+            end = min(start + chunk, num_experts)
+
+            # (experts, out, in)
+            W = W_all[start:end].to(torch.float32)
+
+            if self.settings.row_normalization == RowNormalization.FULL:
+                W_org = W
+
+            if self.settings.row_normalization != RowNormalization.NONE:
+                W_row_norms = LA.vector_norm(W, dim=2, keepdim=True)
+                W = F.normalize(W, p=2, dim=2)
+
+            # lora_A = v^T W for every expert: (experts, 1, in)
+            lora_A = torch.einsum("o,eoi->ei", v, W).unsqueeze(1)
+
+            # lora_B = -weight * v for every expert: (experts, out, 1)
+            lora_B = (-weight * v).view(1, -1, 1).expand(end - start, -1, -1)
+
+            if self.settings.row_normalization == RowNormalization.PRE:
+                lora_B = W_row_norms * lora_B
+            elif self.settings.row_normalization == RowNormalization.FULL:
+                W = W + lora_B @ lora_A
+                W = F.normalize(W, p=2, dim=2)
+                W = W * W_row_norms
+                W = W - W_org
+
+                torch.manual_seed(self.heretic_settings.seed)
+                torch.cuda.manual_seed_all(self.heretic_settings.seed)  # ty:ignore[invalid-argument-type]
+                # Batched over experts.
+                U, S, V = torch.svd_lowrank(W, q=2 * r + 4, niter=6)
+
+                U = U[:, :, :r]
+                S = S[:, :r]
+                Vh = V[:, :, :r].transpose(1, 2)
+                sqrt_S = torch.sqrt(S)
+                lora_B = U * sqrt_S.unsqueeze(1)
+                lora_A = sqrt_S.unsqueeze(2) * Vh
+
+            lora_A_weight.data[start * r : end * r] = lora_A.reshape(-1, d_in).to(
+                lora_A_weight.dtype
+            )
+            lora_B_view[:, :, start:end] = lora_B.permute(1, 2, 0).to(
+                lora_B_weight.dtype
+            )
+
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()
         fast_path = model.reset_model()
         if not fast_path:
-            model.apply_lora(self.lora_rank)
+            model.apply_lora(
+                self.lora_rank,
+                fused_experts=self.settings.modify_fused_experts,
+            )

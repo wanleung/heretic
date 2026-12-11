@@ -378,6 +378,13 @@ row_normalization = "full"
 # larger output files and may slow down evaluation.
 full_normalization_lora_rank = 3
 
+# Whether to also abliterate the routed experts of MoE models that store all experts
+# of a layer as one 3D parameter (fused experts, e.g. Qwen3 MoE, Qwen3.5 MoE and Qwen4
+# in Transformers 5). They are optimized as their own component, "mlp.experts.down_proj",
+# with one rank-r LoRA adapter per expert. Has no effect on models without fused experts.
+# Disable to reproduce results from earlier versions, which left fused experts unmodified.
+modify_fused_experts = true
+
 # The symmetric winsorization to apply to the per-prompt, per-layer residual vectors,
 # expressed as the quantile to clamp to (between 0 and 1). Disabled by default.
 # This can tame so-called "massive activations" that occur in some models.
