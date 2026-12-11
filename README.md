@@ -115,6 +115,21 @@ Qwen3 MoE and Qwen4 models. The reproducibility tests `qwen3.5-moe` and `deepsee
 change with the new default and pass with `modify_fused_experts = false`; their stored
 hashes have not been updated.
 
+### Running a heretic Qwen4 on halogen (AMD Strix Halo)
+
+A merged model saved by Heretic keeps the original parameter names, so it can be converted for the
+[halogen](https://github.com/peonist-ai/halogen-flash-server) inference server with `scripts/quant.sh` from
+[wanleung/halogen-qwen4-35b-a3b-uncensored](https://github.com/wanleung/halogen-qwen4-35b-a3b-uncensored).
+Point `SOURCE` at the saved BF16 folder and choose a `NAME`:
+
+```sh
+MODELS=~/halogen-models-qwen4 SOURCE=~/heretic-out/qwen4 \
+  NAME=qwen4-35b-a3b-heretic-ht4 ./scripts/quant.sh
+```
+
+It writes `NAME.hgn` and `NAME-ngram.hgn` (about 1.5–2 hours on a Strix Halo) and runs `halogen verify --measure`
+against the stock file. This path has not been run end to end yet: no full-size Heretic Qwen4 exists so far.
+
 ## Usage
 
 Prepare a Python 3.10+ environment with PyTorch 2.6+ installed as appropriate
