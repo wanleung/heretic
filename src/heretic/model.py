@@ -29,6 +29,14 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
+from .engram import (
+    ENGRAM_KEY_MAPPING,
+    EngramTable,
+    attach_engram_tables,
+    count_engram_parameters,
+    prepare_engram_tables,
+    skip_engram_loading,
+)
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -235,6 +243,23 @@ class Model:
 
         self.trusted_models = set()
 
+        self.engram_tables: list[EngramTable] = []
+        if settings.stream_engram:
+            self.engram_tables = prepare_engram_tables(
+                settings.model,
+                settings.model_commit,
+                settings.engram_cache_dir,
+                log=print,
+            )
+            if self.engram_tables:
+                total = sum(table.nbytes for table in self.engram_tables)
+                print(
+                    f"* Streaming [bold]{len(self.engram_tables)}[/] Engram table(s) "
+                    f"([bold]{total / 2**30:.1f} GiB[/]) from disk instead of loading them"
+                )
+            else:
+                print("* stream_engram is enabled, but the model has no Engram table")
+
         for dtype in settings.dtypes:
             print(f"* Trying dtype [bold]{dtype}[/]...")
 
@@ -247,7 +272,7 @@ class Model:
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
 
-                self.model = get_model_class(settings.model).from_pretrained(
+                self.model = self._from_pretrained(
                     settings.model,
                     dtype=dtype,
                     device_map=settings.device_map,
@@ -306,6 +331,15 @@ class Model:
 
         print(f"* Transformer model with [bold]{len(self.get_layers())}[/] layers")
 
+        if not self.engram_tables:
+            engram_parameters = count_engram_parameters(self.model)
+            if engram_parameters:
+                engram_gib = engram_parameters * self.model.dtype.itemsize / 2**30
+                print(
+                    f"* The model holds an Engram table of [bold]{engram_gib:.1f} GiB[/] in memory. "
+                    "Set stream_engram = true to keep it on disk instead."
+                )
+
         all_components = {}
         for layer_index in range(len(self.get_layers())):
             for component, modules in self.get_layer_modules(layer_index).items():
@@ -328,6 +362,31 @@ class Model:
                 f"  * [bold]{FUSED_EXPERTS_COMPONENT}[/]: [bold]{len(fused_blocks)}[/] fused expert blocks "
                 f"([bold]{num_experts}[/] experts total; modified by Abliteration if modify_fused_experts is enabled)"
             )
+
+    def _from_pretrained(self, model: str, **kwargs: Any) -> PreTrainedModel:
+        """
+        Loads the model, streaming its Engram tables from disk if stream_engram is enabled
+        (see heretic.engram).
+        """
+        model_class = get_model_class(model)
+
+        if not self.engram_tables:
+            return model_class.from_pretrained(model, **kwargs)
+
+        with skip_engram_loading():
+            loaded = model_class.from_pretrained(
+                model,
+                key_mapping=ENGRAM_KEY_MAPPING,
+                **kwargs,
+            )
+
+        attached = attach_engram_tables(loaded, self.engram_tables)
+        if attached != len(self.engram_tables):
+            raise Exception(
+                f"Expected to attach {len(self.engram_tables)} Engram table(s), attached {attached}."
+            )
+
+        return loaded
 
     def apply_lora(self, lora_rank: int, fused_experts: bool = False):
         # Guard against calling this method at the wrong time.
@@ -437,7 +496,7 @@ class Model:
 
             # Load base model in full precision on CPU to avoid VRAM issues
             print("* Loading base model on CPU (this may take a while)...")
-            base_model = get_model_class(self.settings.model).from_pretrained(
+            base_model = self._from_pretrained(
                 self.settings.model,
                 torch_dtype=self.model.dtype,
                 device_map="cpu",
@@ -507,7 +566,7 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        self.model = self._from_pretrained(
             self.settings.model,
             dtype=self.dtype,
             device_map=self.settings.device_map,

@@ -274,6 +274,22 @@ class Settings(BaseSettings):
         description='Maximum memory to allocate per device (e.g., { "0" = "20GB", "cpu" = "64GB" }).',
     )
 
+    stream_engram: bool = Field(
+        default=False,
+        description=(
+            "Whether to keep the Engram n-gram embedding table of Qwen4 models on disk instead of "
+            "loading it into memory. The table (about 38 GiB for Qwen4-35B-A3B) is copied once into "
+            "engram_cache_dir as a single contiguous file, memory-mapped, and looked up on the CPU, "
+            "so only the rows a prompt uses are read. Heretic never modifies it, and saved models "
+            "contain it unchanged. Has no effect on models without an Engram table."
+        ),
+    )
+
+    engram_cache_dir: str = Field(
+        default="~/.cache/heretic/engram",
+        description="Directory for the contiguous Engram table files used by stream_engram.",
+    )
+
     offload_outputs_to_cpu: bool = Field(
         default=True,
         description=(

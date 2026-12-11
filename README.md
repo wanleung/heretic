@@ -115,6 +115,23 @@ Qwen3 MoE and Qwen4 models. The reproducibility tests `qwen3.5-moe` and `deepsee
 change with the new default and pass with `modify_fused_experts = false`; their stored
 hashes have not been updated.
 
+### Qwen4's Engram table can stay on disk
+
+Qwen4 models have an Engram n-gram embedding table of tens of gigabytes (about 38 GiB of
+the ~103 GiB of Qwen4-35B-A3B), but each token only reads a few of its rows, and Heretic
+never modifies it. With
+
+```toml
+stream_engram = true
+```
+
+the table is not loaded into (GPU) memory. Instead, its shards are copied once into a
+single file in `engram_cache_dir` (default `~/.cache/heretic/engram`). That file is
+memory-mapped read-only and looked up on the CPU. The checkpoint's shards are never
+read while loading, and saved or merged models contain the table unchanged. This needs
+free disk space for one copy of the table. Lookups are slower than from GPU memory, but
+the rest of the model is unaffected.
+
 ### Running a heretic Qwen4 on halogen (AMD Strix Halo)
 
 A merged model saved by Heretic keeps the original parameter names, so it can be converted for the

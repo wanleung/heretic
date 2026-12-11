@@ -27,6 +27,16 @@ device_map = "auto"
 # Maximum memory to allocate per device.
 # max_memory = { "0" = "20GB", "cpu" = "64GB" }
 
+# Whether to keep the Engram n-gram embedding table of Qwen4 models on disk instead of
+# loading it into memory. The table (about 38 GiB for Qwen4-35B-A3B) is copied once into
+# engram_cache_dir as a single contiguous file, memory-mapped, and looked up on the CPU,
+# so only the rows a prompt uses are read. Heretic never modifies it, and saved models
+# contain it unchanged. Has no effect on models without an Engram table.
+stream_engram = false
+
+# Directory for the contiguous Engram table files used by stream_engram.
+engram_cache_dir = "~/.cache/heretic/engram"
+
 # Whether to move intermediate analysis tensors (such as residuals and logprobs)
 # to CPU memory as soon as possible to reduce peak VRAM usage.
 # This lowers peak VRAM usage during residual analysis and evaluation,

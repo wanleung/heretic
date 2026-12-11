@@ -154,6 +154,8 @@ def obtain_export_strategy(
                     **model.revision_kwargs,
                 )
                 footprint_bytes = meta_model.get_memory_footprint()
+                # Streamed Engram tables stay on disk (see heretic.engram).
+                footprint_bytes -= sum(table.nbytes for table in model.engram_tables)
                 footprint_gb = footprint_bytes / (1024**3)
                 print(
                     f"[yellow]Estimated RAM required (excluding overhead): [bold]~{footprint_gb:.2f} GB[/][/]"
